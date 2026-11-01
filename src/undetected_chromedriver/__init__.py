@@ -25,11 +25,11 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
-from weakref import finalize
 
 import selenium.webdriver.chrome.service
 import selenium.webdriver.chrome.webdriver
@@ -247,7 +247,10 @@ class Chrome(selenium.webdriver.chrome.webdriver.WebDriver):
 
         """
 
-        finalize(self, self._ensure_close, self)
+        # Do not pass `self` to finalize(): an argument that references the
+        # object keeps it alive forever, so neither the finalizer nor __del__
+        # would ever run. __del__ calls quit(), which stops the driver and the
+        # browser.
         self.debug = debug
         self.patcher = Patcher(
             executable_path=driver_executable_path,
@@ -471,11 +474,19 @@ class Chrome(selenium.webdriver.chrome.webdriver.WebDriver):
             self.patcher.executable_path
         )
 
-        super().__init__(
-            service=service,
-            options=options,
-            keep_alive=keep_alive,
-        )
+        try:
+            super().__init__(
+                service=service,
+                options=options,
+                keep_alive=keep_alive,
+            )
+        except BaseException:
+            # The browser is already running, but selenium only cleans up
+            # chromedriver when the service or session fails to start (e.g.
+            # "Can not connect to the Service"). The caller never gets a
+            # driver to quit(), so stop the browser here or it is orphaned.
+            self._kill_browser()
+            raise
 
         self.reactor = None
 
@@ -779,11 +790,7 @@ class Chrome(selenium.webdriver.chrome.webdriver.WebDriver):
             logger.debug("shutting down reactor")
         except AttributeError:
             pass
-        try:
-            os.kill(self.browser_pid, 15)
-            logger.debug("gracefully closed browser")
-        except Exception as e:  # noqa
-            pass
+        self._kill_browser()
         if (
             hasattr(self, "keep_user_data_dir")
             and hasattr(self, "user_data_dir")
@@ -846,23 +853,57 @@ class Chrome(selenium.webdriver.chrome.webdriver.WebDriver):
     def __dir__(self):
         return object.__dir__(self)
 
+    def _kill_browser(self, timeout=2.0):
+        """Stop the browser and its child processes, then forget its pid.
+
+        A detached browser is started in its own session, so its pid is also
+        its process group id and the whole group (renderers, zygote, GPU
+        process) is signalled. SIGTERM first, SIGKILL if it is still running
+        after `timeout`. Forgetting the pid makes a second call (quit() then
+        __del__) a no-op, so a recycled pid is never signalled.
+        """
+        pid = getattr(self, "browser_pid", None)
+        if not pid:
+            return
+        self.browser_pid = None
+
+        if not IS_POSIX:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            return
+
+        try:
+            group = os.getpgid(pid) == pid
+        except OSError:
+            return  # already gone
+
+        def send(sig):
+            if group:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+
+        try:
+            send(signal.SIGTERM)
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                time.sleep(0.05)
+                send(0)  # raises once no process is left
+            send(signal.SIGKILL)
+            logger.debug("browser did not exit after SIGTERM, killed it")
+        except ProcessLookupError:
+            logger.debug("gracefully closed browser")
+        except OSError as e:
+            logger.debug("could not stop browser %d: %s" % (pid, e))
+
     def __del__(self):
         try:
             self.service.process.kill()
         except:  # noqa
             pass
         self.quit()
-
-    @classmethod
-    def _ensure_close(cls, self):
-        # needs to be a classmethod so finalize can find the reference
-        logger.info("ensuring close")
-        if (
-            hasattr(self, "service")
-            and hasattr(self.service, "process")
-            and hasattr(self.service.process, "kill")
-        ):
-            self.service.process.kill()
 
 
 def find_chrome_executable():
