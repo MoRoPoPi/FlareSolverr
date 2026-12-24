@@ -229,6 +229,8 @@ session. When you no longer need to use a session you should make sure to close 
 | proxy               | Optional, default disabled. Eg: `"proxy": {"url": "http://127.0.0.1:8888"}`. You must include the proxy schema in the URL: `http://`, `socks4://` or `socks5://`. Authorization (username/password) is not supported. (When the `session` parameter is set, the proxy is ignored; a session specific proxy can be set in `sessions.create`.) |
 | waitInSeconds       | Optional, default none. Length to wait in seconds after solving the challenge, and before returning the results. Useful to allow it to load dynamic content.                                                                                                                                                                                 |
 | disableMedia        | Optional, default false. When true FlareSolverr will prevent media resources (images, CSS, and fonts) from being loaded to speed up navigation.                                                                                                                                                                                              |
+| eagerLoad           | Optional, default false. Return once the document itself is read, without waiting for ads and other late resources. Leave it off for pages that build their content with JavaScript. |
+| fallbackProxy       | Optional, default false. Load this page through `FALLBACK_PROXY_URL`, in a browser of its own. |
 | tabs_till_verify    | Optional, default none. Number of times the `Tab` button is needed to be pressed to end up on the turnstile captcha, in order to verify it. After verifying the captcha, the result will be stored in the solution under `turnstile_token`.                                                                                                  |
 
 > **Warning**
@@ -318,6 +320,10 @@ This works like `request.get`, with the addition of the postData parameter. Note
 | HEADLESS             | true                   | Only for debugging. To run the web browser in headless mode or visible.                                                                  |
 | DISABLE_MEDIA        | false                  | To disable loading images, CSS, and other media in the web browser to save network bandwidth.                                            |
 | BROWSER_WAIT_TIMEOUT | 1                    | Seconds to wait for the web browser to reach an expected page state on each attempt. Increase it on slow hosts or slow websites.         |
+| BROWSER_POOL_SIZE    | 0                      | Browsers kept open between requests. Each serves one request at a time. 0 starts a new browser for every request.                        |
+| BROWSER_POOL_MAX_USES | 100                    | Pages after which a pooled browser is replaced.                                                                                          |
+| BROWSER_POOL_MAX_AGE_MINUTES | 60                     | Minutes after which a pooled browser is replaced.                                                                                        |
+| FALLBACK_PROXY_URL   | none                   | Proxy, with its login, for requests with `fallbackProxy: true`. `{session}` becomes a new name for each request.                         |
 | TEST_URL             | https://www.google.com | FlareSolverr makes a request on start to make sure the web browser is working. You can change that URL if it is blocked in your country. |
 | PORT                 | 8191                   | Listening port. You don't need to change this if you are running on Docker.                                                              |
 | HOST                 | 0.0.0.0                | Listening interface. You don't need to change this if you are running on Docker.                                                         |

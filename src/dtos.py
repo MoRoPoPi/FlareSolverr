@@ -51,6 +51,14 @@ class V1RequestBase(object):
     disableMedia: bool = None
     # Optional when you've got a turnstile captcha that needs to be clicked after X number of Tab presses
     tabs_till_verify : int = None
+    # Return as soon as the document is read, without waiting for ads and other late resources
+    eagerLoad: bool = None
+    # Load the page through FALLBACK_PROXY_URL
+    fallbackProxy: bool = None
+    # hidden: set while the request runs
+    challengeFound: bool = False
+    usedBrowser: bool = False
+    diagnostics: dict = None
 
     def __init__(self, _dict):
         self.__dict__.update(_dict)
@@ -65,6 +73,9 @@ class V1ResponseBase(object):
     startTimestamp: int = None
     endTimestamp: int = None
     version: str = None
+
+    # What the browser did for this request, see _summarize
+    diagnostics: dict = None
 
     # V1ResponseSolution
     solution: ChallengeResolutionResultT = None

@@ -1,3 +1,4 @@
+import json
 import logging
 import platform
 import sys
@@ -5,7 +6,7 @@ import time
 from datetime import timedelta
 from html import escape
 from random import uniform
-from urllib.parse import unquote, quote
+from urllib.parse import unquote, quote, urlsplit
 
 from func_timeout import FunctionTimedOut, func_timeout
 from selenium.common import TimeoutException
@@ -18,9 +19,11 @@ from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.support.wait import WebDriverWait
 
 import utils
+from browser_pool import BROWSER_POOL, NeedsNewBrowser
 from dtos import (STATUS_ERROR, STATUS_OK, ChallengeResolutionResultT,
                   ChallengeResolutionT, HealthResponse, IndexResponse,
                   V1RequestBase, V1ResponseBase)
+from fallback_proxy import fallback_proxy
 from sessions import SessionsStorage
 
 ACCESS_DENIED_TITLES = [
@@ -98,6 +101,7 @@ def health_endpoint() -> HealthResponse:
 def controller_v1_endpoint(req: V1RequestBase) -> V1ResponseBase:
     start_ts = int(time.time() * 1000)
     logging.info(f"Incoming request => POST /v1 body: {utils.object_to_dict(req)}")
+    req.diagnostics = {}
     res: V1ResponseBase
     try:
         res = _controller_v1_handler(req)
@@ -111,9 +115,43 @@ def controller_v1_endpoint(req: V1RequestBase) -> V1ResponseBase:
     res.startTimestamp = start_ts
     res.endTimestamp = int(time.time() * 1000)
     res.version = utils.get_flaresolverr_version()
+    _summarize(req, res)
     logging.debug(f"Response => POST /v1 body: {utils.object_to_dict(res)}")
     logging.info(f"Response in {(res.endTimestamp - res.startTimestamp) / 1000} s")
     return res
+
+
+def _summarize(req: V1RequestBase, res: V1ResponseBase) -> None:
+    """One log line per page, and the same facts in the response, so that the
+    caller can store them next to what it did with the page."""
+    if not req.url:
+        return
+    res.diagnostics = {
+        **req.diagnostics,
+        'totalMs': res.endTimestamp - res.startTimestamp,
+        'poolBrowsers': BROWSER_POOL.open_count(),
+        'memoryMb': _memory_mb(),
+    }
+    logging.info('Page summary: ' + json.dumps({
+        'host': urlsplit(req.url).hostname,
+        'status': res.status,
+        **res.diagnostics,
+        **({'error': str(res.message).split('\\n')[0][:200]} if res.status == STATUS_ERROR else {}),
+    }))
+
+
+def _memory_mb():
+    """Memory the container cannot give back, without the file cache."""
+    try:
+        with open('/sys/fs/cgroup/memory.stat') as f:
+            stat = dict(line.split() for line in f)
+        return (int(stat['anon']) + int(stat['shmem'])) >> 20
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def _ms_since(start: float) -> int:
+    return int((time.monotonic() - start) * 1000)
 
 
 def _controller_v1_handler(req: V1RequestBase) -> V1ResponseBase:
@@ -227,8 +265,37 @@ def _cmd_sessions_destroy(req: V1RequestBase) -> V1ResponseBase:
 
 
 def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
+    start = time.monotonic()
+    if not req.fallbackProxy:
+        try:
+            return _resolve_with_browser(req, method)
+        except NeedsNewBrowser:
+            logging.info("Challenge in a used browser: starting over in a new one")
+            req.diagnostics['restarted'] = True
+            req.maxTimeout = max(1, int(req.maxTimeout) - _ms_since(start))
+            return _resolve_with_browser(req, method, new_browser=True)
+    try:
+        with fallback_proxy(req.url) as proxy:
+            req.proxy = proxy
+            req.session = None
+            # the time spent looking for an address counts
+            req.diagnostics['proxyAddressMs'] = _ms_since(start)
+            req.maxTimeout = max(1, int(req.maxTimeout) - _ms_since(start))
+            return _resolve_with_browser(req, method)
+    except OSError as e:
+        raise Exception('The fallback proxy could not be opened. ' + str(e))
+
+
+def _can_use_pool(req: V1RequestBase, method: str) -> bool:
+    # Anything that would leave its mark on the browser gets a browser of its own.
+    return (method == 'GET' and not req.session and not req.proxy and not req.cookies
+            and not req.returnScreenshot and req.tabs_till_verify is None)
+
+
+def _resolve_with_browser(req: V1RequestBase, method: str, new_browser: bool = False) -> ChallengeResolutionT:
     timeout = int(req.maxTimeout) / 1000
     driver = None
+    pooled = None
     try:
         if req.session:
             session_id = req.session
@@ -243,15 +310,37 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
 
             driver = session.driver
         else:
-            driver = utils.get_webdriver(req.proxy)
-            logging.debug('New instance of webdriver has been created to perform the request')
-        return func_timeout(timeout, _evil_logic, (req, driver, method))
+            start = time.monotonic()
+            if _can_use_pool(req, method):
+                pooled = BROWSER_POOL.take(new=new_browser)
+            if pooled is not None:
+                driver = pooled.driver
+                req.usedBrowser = pooled.uses > 1
+            else:
+                req.usedBrowser = False
+                driver = utils.get_webdriver(req.proxy, 'eager' if req.eagerLoad and method == 'GET' else 'normal')
+                logging.debug('New instance of webdriver has been created to perform the request')
+            # reused: an open one; opened: new, and stays open; single: closed after this page
+            req.diagnostics.update(
+                browser='single' if pooled is None else 'reused' if req.usedBrowser else 'opened',
+                browserPages=pooled.uses if pooled is not None else 1,
+                browserReadyMs=_ms_since(start))
+        result = func_timeout(timeout, _evil_logic, (req, driver, method))
+        if pooled is not None:
+            done, pooled, driver = pooled, None, None
+            BROWSER_POOL.give_back(done)
+        return result
+    except NeedsNewBrowser:
+        raise
     except FunctionTimedOut:
-        raise Exception(f'Error solving the challenge. Timeout after {timeout} seconds.')
+        raise Exception(f'Error solving the challenge. Timeout after {timeout} seconds.'
+                        + (' The anti-bot check was still showing.' if req.challengeFound else ''))
     except Exception as e:
         raise Exception('Error solving the challenge. ' + str(e).replace('\n', '\\n'))
     finally:
-        if not req.session and driver is not None:
+        if pooled is not None:
+            BROWSER_POOL.discard(pooled)
+        elif not req.session and driver is not None:
             if utils.PLATFORM_VERSION == "nt":
                 driver.close()
             driver.quit()
@@ -378,7 +467,13 @@ def _evil_logic(req: V1RequestBase, driver: WebDriver, method: str) -> Challenge
         _post_request(req, driver)
     else:
         if req.tabs_till_verify is None:
+            start = time.monotonic()
             driver.get(req.url)
+            if not req.eagerLoad and driver.capabilities.get('pageLoadStrategy') == 'eager':
+                # a pooled browser returns early; func_timeout ends this wait
+                WebDriverWait(driver, int(req.maxTimeout) / 1000, poll_frequency=0.1).until(
+                    lambda d: d.execute_script('return document.readyState') == 'complete')
+            req.diagnostics['loadMs'] = _ms_since(start)
         else:
             turnstile_token = _resolve_turnstile_captcha(req, driver)
 
@@ -430,6 +525,13 @@ def _evil_logic(req: V1RequestBase, driver: WebDriver, method: str) -> Challenge
 
     browser_wait_timeout = utils.get_config_browser_wait_timeout()
     attempt = 0
+    req.challengeFound = challenge_found
+    challenge_start = time.monotonic()
+    if challenge_found:
+        # stays 'unsolved' when the request runs out of time
+        req.diagnostics['challenge'] = 'unsolved'
+    if challenge_found and req.usedBrowser:
+        raise NeedsNewBrowser()
     if challenge_found:
         while True:
             try:
@@ -465,6 +567,7 @@ def _evil_logic(req: V1RequestBase, driver: WebDriver, method: str) -> Challenge
             logging.debug("Timeout waiting for redirect")
 
         logging.info("Challenge solved!")
+        req.diagnostics.update(challenge='solved', challengeMs=_ms_since(challenge_start))
         res.message = "Challenge solved!"
     else:
         logging.info("Challenge not detected!")

@@ -137,7 +137,7 @@ def create_proxy_extension(proxy: dict) -> str:
     return proxy_extension_dir
 
 
-def get_webdriver(proxy: dict = None) -> WebDriver:
+def get_webdriver(proxy: dict = None, page_load_strategy: str = 'normal') -> WebDriver:
     global PATCHED_DRIVER_PATH, USER_AGENT
     logging.debug('Launching web browser...')
 
@@ -205,6 +205,7 @@ def get_webdriver(proxy: dict = None) -> WebDriver:
         options.add_argument('--proxy-server=%s' % proxy_url)
 
     options.add_argument('--disable-features=%s' % ','.join(disabled_features))
+    options.page_load_strategy = page_load_strategy
 
     # note: headless mode is detected (headless = True)
     # we launch the browser in head-full mode with the window hidden
