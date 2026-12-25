@@ -11,19 +11,22 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
+from urllib.parse import urlsplit
 
 from func_timeout import FunctionTimedOut, func_timeout
 from selenium.webdriver.chrome.webdriver import WebDriver
 
 import utils
+from fallback_proxy import ALWAYS_PROXY, ProxyAddress
 
 CHECK_TIMEOUT_SECONDS = 5
 
 
 class NeedsNewBrowser(Exception):
-    """A site showed its anti-bot check to a browser that had loaded pages
-    before. On our server such a browser stayed stuck on the check while a new
-    one got the page, so the request starts over in a new one."""
+    """This browser will not get the page, but a new one might, so the request
+    starts over. Either a site showed its anti-bot check to a browser that had
+    loaded pages before (on our server it stayed stuck while a new one got the
+    page), or, behind a proxy, the address is refused, stuck or dead."""
 
 
 @dataclass
@@ -31,6 +34,9 @@ class PooledBrowser:
     driver: WebDriver
     uses: int = 0
     opened_at: float = field(default_factory=time.monotonic)
+    address: Optional[ProxyAddress] = None
+    # Sites that gave this browser a page. A solved check counts for the next one.
+    hosts: set = field(default_factory=set)
 
 
 class BrowserPool:
@@ -42,28 +48,42 @@ class BrowserPool:
         self._idle: list[PooledBrowser] = []
         self._lent = 0
         self._lock = threading.Lock()
+        self._freed = threading.Condition(self._lock)
 
-    def take(self, new: bool = False) -> Optional[PooledBrowser]:
+    def take(self, new: bool = False, url: str = '', wait_seconds: float = 0) -> Optional[PooledBrowser]:
         """Lends a browser to the caller, who must call give_back or discard.
         Returns None when every browser is in use or the pool is turned off."""
         with self._lock:
-            if self._lent + (len(self._idle) if new else 0) >= self.size:
+            # A caller that gave up is replaced before its request has ended here.
+            if ALWAYS_PROXY:
+                if not self._freed.wait_for(lambda: self._lent < self.size, wait_seconds):
+                    return None
+                if new and self._idle and self._lent + len(self._idle) >= self.size:
+                    replaced = self._idle.pop(0)
+                    threading.Thread(target=_quit, args=(replaced,), daemon=True).start()
+            elif self._lent + (len(self._idle) if new else 0) >= self.size:
                 return None
             self._lent += 1
-            browser = self._idle.pop() if self._idle and not new else None
+            browser = self._pick(urlsplit(url).hostname) if self._idle and not new else None
         try:
             if browser is not None and not self._usable(browser):
                 _quit(browser)
                 browser = None
             if browser is None:
-                browser = PooledBrowser(utils.get_webdriver(page_load_strategy='eager'))
+                browser = _open(url)
                 logging.info("Opened a browser for the pool")
             browser.uses += 1
             return browser
         except BaseException:
             with self._lock:
                 self._lent -= 1
+                self._freed.notify()
             raise
+
+    def _pick(self, host: Optional[str]) -> PooledBrowser:
+        known = next((b for b in self._idle if host in b.hosts), self._idle[-1])
+        self._idle.remove(known)
+        return known
 
     def give_back(self, browser: PooledBrowser) -> None:
         """Only for a browser whose request succeeded. After an error or a
@@ -76,13 +96,22 @@ class BrowserPool:
         with self._lock:
             self._lent -= 1
             self._idle.append(browser)
+            self._freed.notify()
 
     def discard(self, browser: PooledBrowser) -> None:
+        if ALWAYS_PROXY:
+            # A stuck browser took up to 25 s to close, which the next try needs.
+            threading.Thread(target=_quit, args=(browser,), daemon=True).start()
+            with self._lock:
+                self._lent -= 1
+                self._freed.notify()
+            return
         try:
             _quit(browser)
         finally:
             with self._lock:
                 self._lent -= 1
+                self._freed.notify()
 
     def open_count(self) -> int:
         with self._lock:
@@ -92,6 +121,17 @@ class BrowserPool:
         return (browser.uses < self.max_uses
                 and time.monotonic() - browser.opened_at < self.max_age_seconds
                 and _open_blank_page(browser))
+
+
+def _open(url: str) -> PooledBrowser:
+    address = ProxyAddress(url) if ALWAYS_PROXY else None
+    try:
+        return PooledBrowser(
+            utils.get_webdriver(address and address.proxy, 'eager'), address=address)
+    except BaseException:
+        if address is not None:
+            address.close()
+        raise
 
 
 def _open_blank_page(browser: PooledBrowser) -> bool:
@@ -108,6 +148,9 @@ def _quit(browser: PooledBrowser) -> None:
         browser.driver.quit()
     except Exception as e:
         logging.warning("A pooled browser did not close cleanly: %s", type(e).__name__)
+    finally:
+        if browser.address is not None:
+            browser.address.close()
 
 
 BROWSER_POOL = BrowserPool(

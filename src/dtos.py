@@ -53,11 +53,15 @@ class V1RequestBase(object):
     tabs_till_verify : int = None
     # Return as soon as the document is read, without waiting for ads and other late resources
     eagerLoad: bool = None
+    # Return only once this CSS selector has text, for a page that fills itself in with a script.
+    # Replaces waitInSeconds.
+    waitForSelector: str = None
     # Load the page through FALLBACK_PROXY_URL
     fallbackProxy: bool = None
     # hidden: set while the request runs
     challengeFound: bool = False
     usedBrowser: bool = False
+    sitOutCheck: bool = False
     diagnostics: dict = None
 
     def __init__(self, _dict):

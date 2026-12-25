@@ -23,7 +23,7 @@ from browser_pool import BROWSER_POOL, NeedsNewBrowser
 from dtos import (STATUS_ERROR, STATUS_OK, ChallengeResolutionResultT,
                   ChallengeResolutionT, HealthResponse, IndexResponse,
                   V1RequestBase, V1ResponseBase)
-from fallback_proxy import fallback_proxy
+from fallback_proxy import ALWAYS_PROXY, fallback_proxy
 from sessions import SessionsStorage
 
 ACCESS_DENIED_TITLES = [
@@ -264,9 +264,47 @@ def _cmd_sessions_destroy(req: V1RequestBase) -> V1ResponseBase:
     })
 
 
+SELECTOR_SECONDS = 15
+
+# Behind the proxy. Most Justia pages loaded on 2026-12-25 came from an address
+# that got no check. Of the checks shown only three were solved, after 12, 43 and
+# 45 s. So a check means a new address at once, and only the last try sits it out.
+PROXY_ATTEMPTS = 5
+PROXY_CHECK_SECONDS = 3
+PROXY_LOAD_SECONDS = 12
+# Ends a try whose browser stopped answering.
+PROXY_ATTEMPT_SECONDS = 26
+# How long a page that is already read may go on loading ads and trackers.
+PROXY_SETTLE_SECONDS = 8
+# Below this a new address and browser would not get to the page.
+PROXY_MIN_ATTEMPT_MS = 8_000
+
+
+def _resolve_behind_proxy(req: V1RequestBase, method: str) -> ChallengeResolutionT:
+    deadline = time.monotonic() + int(req.maxTimeout) / 1000
+    attempt = 0
+    if req.url.startswith('http://'):
+        # The proxy only opens https connections.
+        req.url = 'https://' + req.url[len('http://'):]
+    while True:
+        attempt += 1
+        req.sitOutCheck = attempt == PROXY_ATTEMPTS
+        try:
+            return _resolve_with_browser(req, method, new_browser=attempt > 1)
+        except NeedsNewBrowser as e:
+            left = int((deadline - time.monotonic()) * 1000)
+            logging.info("Attempt %d behind the proxy failed: %s", attempt, e)
+            req.diagnostics.update(restarted=True, attempts=attempt + 1)
+            if attempt >= PROXY_ATTEMPTS or left < PROXY_MIN_ATTEMPT_MS:
+                raise Exception('Error solving the challenge. ' + str(e))
+            req.maxTimeout = left
+
+
 def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
     start = time.monotonic()
-    if not req.fallbackProxy:
+    if ALWAYS_PROXY and _can_use_pool(req, method):
+        return _resolve_behind_proxy(req, method)
+    if not req.fallbackProxy and not ALWAYS_PROXY:
         try:
             return _resolve_with_browser(req, method)
         except NeedsNewBrowser:
@@ -311,7 +349,16 @@ def _resolve_with_browser(req: V1RequestBase, method: str, new_browser: bool = F
             driver = session.driver
         else:
             start = time.monotonic()
-            if _can_use_pool(req, method):
+            if ALWAYS_PROXY and _can_use_pool(req, method):
+                deadline = start + timeout
+                pooled = BROWSER_POOL.take(new=new_browser, url=req.url, wait_seconds=timeout / 2)
+                if pooled is None:
+                    # Never without the proxy.
+                    raise Exception('Every browser is in use.')
+                timeout = max(1, deadline - time.monotonic())
+                if not req.sitOutCheck:
+                    timeout = min(timeout, PROXY_ATTEMPT_SECONDS)
+            elif _can_use_pool(req, method):
                 pooled = BROWSER_POOL.take(new=new_browser)
             if pooled is not None:
                 driver = pooled.driver
@@ -327,15 +374,22 @@ def _resolve_with_browser(req: V1RequestBase, method: str, new_browser: bool = F
                 browserReadyMs=_ms_since(start))
         result = func_timeout(timeout, _evil_logic, (req, driver, method))
         if pooled is not None:
+            pooled.hosts.add(urlsplit(req.url).hostname)
             done, pooled, driver = pooled, None, None
             BROWSER_POOL.give_back(done)
         return result
     except NeedsNewBrowser:
         raise
     except FunctionTimedOut:
+        if ALWAYS_PROXY and pooled is not None:
+            raise NeedsNewBrowser(f'Timeout after {timeout:.0f} seconds.'
+                                  + (' The anti-bot check was still showing.' if req.challengeFound else ''))
         raise Exception(f'Error solving the challenge. Timeout after {timeout} seconds.'
                         + (' The anti-bot check was still showing.' if req.challengeFound else ''))
     except Exception as e:
+        if ALWAYS_PROXY and pooled is not None and (
+                isinstance(e, TimeoutException) or 'net::ERR_' in str(e) or 'has blocked this request' in str(e)):
+            raise NeedsNewBrowser(str(e).split('\n')[0])
         raise Exception('Error solving the challenge. ' + str(e).replace('\n', '\\n'))
     finally:
         if pooled is not None:
@@ -468,11 +522,20 @@ def _evil_logic(req: V1RequestBase, driver: WebDriver, method: str) -> Challenge
     else:
         if req.tabs_till_verify is None:
             start = time.monotonic()
+            if ALWAYS_PROXY:
+                driver.set_page_load_timeout(PROXY_LOAD_SECONDS)
             driver.get(req.url)
             if not req.eagerLoad and driver.capabilities.get('pageLoadStrategy') == 'eager':
                 # a pooled browser returns early; func_timeout ends this wait
-                WebDriverWait(driver, int(req.maxTimeout) / 1000, poll_frequency=0.1).until(
-                    lambda d: d.execute_script('return document.readyState') == 'complete')
+                try:
+                    WebDriverWait(driver, PROXY_SETTLE_SECONDS if ALWAYS_PROXY else int(req.maxTimeout) / 1000,
+                                  poll_frequency=0.1).until(
+                        lambda d: d.execute_script('return document.readyState') == 'complete')
+                except TimeoutException:
+                    if not ALWAYS_PROXY:
+                        raise
+                    # The document itself is read. A slow address still loads ads and trackers.
+                    req.diagnostics['loadedInFull'] = False
             req.diagnostics['loadMs'] = _ms_since(start)
         else:
             turnstile_token = _resolve_turnstile_captcha(req, driver)
@@ -531,7 +594,7 @@ def _evil_logic(req: V1RequestBase, driver: WebDriver, method: str) -> Challenge
         # stays 'unsolved' when the request runs out of time
         req.diagnostics['challenge'] = 'unsolved'
     if challenge_found and req.usedBrowser:
-        raise NeedsNewBrowser()
+        raise NeedsNewBrowser('The anti-bot check was shown to a used browser.')
     if challenge_found:
         while True:
             try:
@@ -552,6 +615,11 @@ def _evil_logic(req: V1RequestBase, driver: WebDriver, method: str) -> Challenge
 
             except TimeoutException:
                 logging.debug("Timeout waiting for selector")
+                if ALWAYS_PROXY and not req.sitOutCheck:
+                    if time.monotonic() - challenge_start > PROXY_CHECK_SECONDS:
+                        raise NeedsNewBrowser('The anti-bot check was still showing.')
+                    html_element = driver.find_element(By.TAG_NAME, "html")
+                    continue
 
                 click_verify(driver)
 
@@ -582,7 +650,15 @@ def _evil_logic(req: V1RequestBase, driver: WebDriver, method: str) -> Challenge
     if not req.returnOnlyCookies:
         challenge_res.headers = {}  # todo: fix, selenium not provides this info
 
-        if req.waitInSeconds and req.waitInSeconds > 0:
+        if req.waitForSelector:
+            start = time.monotonic()
+            WebDriverWait(driver, SELECTOR_SECONDS, poll_frequency=0.2, ignored_exceptions=[Exception]).until(
+                lambda d: d.execute_script(
+                    'const e = document.querySelector(arguments[0]); return !!e && e.textContent.trim().length > 0',
+                    req.waitForSelector),
+                'The text of the page did not appear.')
+            req.diagnostics['selectorMs'] = _ms_since(start)
+        elif req.waitInSeconds and req.waitInSeconds > 0:
             logging.info("Waiting " + str(req.waitInSeconds) + " seconds before returning the response...")
             time.sleep(req.waitInSeconds)
 
